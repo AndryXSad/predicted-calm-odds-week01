@@ -36,10 +36,13 @@ POLL_SEC.  Standard library only.
 """
 
 import hashlib
+import http.client
 import json
 import math
 import os
 import re
+import subprocess
+import tempfile
 import sys
 import time
 import urllib.error
@@ -76,36 +79,66 @@ def http_json(url, payload=None, headers=None, timeout=30):
         head["Content-Type"] = "application/json"
     if headers:
         head.update(headers)
-    req = urllib.request.Request(url, data=data, headers=head)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode())
+    # Public price hosts occasionally drop a connection mid-answer;
+    # a short retry keeps one hiccup from wasting a whole cycle.
+    last = None
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, data=data, headers=head)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode())
+        except (urllib.error.URLError, ConnectionError, TimeoutError, http.client.HTTPException) as exc:
+            last = exc
+            time.sleep(2 * (attempt + 1))
+    raise last
 
 
 class Venue:
-    """Thin predicted.gg client; the key never leaves this process."""
+    """Thin predicted.gg client over curl.
+
+    Python's urllib repeatedly truncates this venue's large chunked
+    responses on the entrant's host (IncompleteRead mid-page), while
+    curl --http1.1 reads them whole, so every call goes through curl.
+    The bearer key sits in a mode-600 curl config file, never in argv.
+    """
 
     def __init__(self, key):
-        self.key = key
+        fd, self.config_path = tempfile.mkstemp(prefix="predicted-curl-")
+        with os.fdopen(fd, "w") as fh:
+            fh.write(f'header = "Authorization: Bearer {key}"\n')
+        os.chmod(self.config_path, 0o600)
 
     def call(self, method, path, payload=None):
-        data = json.dumps(payload).encode() if payload is not None else None
-        req = urllib.request.Request(
-            API + path,
-            data=data,
-            method=method,
-            headers={
-                "User-Agent": UA,
-                "Accept": "application/json",
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.key}",
-            },
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                return json.loads(resp.read().decode())
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode(errors="replace")[:300]
-            raise RuntimeError(f"HTTP {exc.code} {path}: {body}") from exc
+        # GETs retry on a dropped connection; an order POST never does,
+        # because a retry after an ambiguous drop could double-submit
+        # (the client_order_id would dedupe it, but calm beats clever).
+        attempts = 3 if method == "GET" else 1
+        last = None
+        for attempt in range(attempts):
+            cmd = [
+                "curl", "--http1.1", "-sS", "-K", self.config_path,
+                "-A", UA, "-H", "Accept: application/json",
+                "-w", "\n%{http_code}", "-X", method, API + path,
+            ]
+            data = None
+            if payload is not None:
+                cmd += ["-H", "Content-Type: application/json", "--data-binary", "@-"]
+                data = json.dumps(payload)
+            env = dict(os.environ, HOME="/tmp/emptyhome")
+            proc = subprocess.run(
+                cmd, input=data, capture_output=True, text=True,
+                env=env, timeout=60,
+            )
+            if proc.returncode == 0 and "\n" in proc.stdout:
+                body, _, code = proc.stdout.rpartition("\n")
+                if code.startswith("2"):
+                    return json.loads(body)
+                raise RuntimeError(f"HTTP {code} {path}: {body[:300]}")
+            last = RuntimeError(
+                f"curl rc={proc.returncode} {path}: {proc.stderr[:200]}"
+            )
+            time.sleep(2 * (attempt + 1))
+        raise last
 
     def equity_and_cash(self):
         acct = self.call("GET", "/v1/account")
@@ -127,7 +160,7 @@ class Venue:
         symbols = set()
         cursor = ""
         while True:
-            path = "/v1/instruments?asset_class=prediction&resolution_status=open&limit=500"
+            path = "/v1/instruments?asset_class=prediction&resolution_status=open&limit=200"
             if cursor:
                 path += "&cursor=" + urllib.parse.quote(cursor, safe="")
             page = self.call("GET", path)
